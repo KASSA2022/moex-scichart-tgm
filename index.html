@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"/>
+  <title>MOEX APIM — SBER 1m</title>
+
+  <!-- Telegram WebApp SDK (безопасно и вне Telegram) -->
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+
+  <!-- SciChart из вашей папки lib -->
+  <script src="/lib/scichart.browser.js"></script>
+
+  <style>
+    html, body, #root { height:100%; margin:0; background:#0e2a4b; color:#e0e0e0; }
+    #hud {
+      position:absolute; left:8px; top:8px; z-index:10;
+      background:rgba(0,0,0,0.35); padding:6px 8px; border-radius:8px; font:12px/1.2 sans-serif;
+    }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+  <div id="hud"><span id="status">Инициализация…</span></div>
+
+  <script>
+    // Telegram обвязка (работает и вне Telegram)
+    const tg = window.Telegram?.WebApp;
+    try { tg?.ready(); tg?.expand(); } catch {}
+
+    // Пути к wasm — из /lib/wasm
+    SciChart.SciChartSurface.configure({
+      wasmUrl:  "/lib/wasm/scichart2d.wasm",
+      dataUrl:  "/lib/wasm/scichart2d.data",
+      wasmCodeUrl: "/lib/wasm/scichart2d.js"
+    });
+
+    const setStatus = (s) => (document.getElementById("status").textContent = s);
+
+    // Параметры
+    const SYMBOL = "sber";
+    const BOARD  = "tqbr";
+    const INTERVAL = 1;
+    const POLL_MS  = 3000;
+    const LOOKBACK_MIN = 180;
+
+    // Хелперы дат/URL
+    const pad = (n)=>String(n).padStart(2,"0");
+    const toIsoLocal = (dt)=>`${dt.getFullYear()}-${pad(dt.getMonth()+1)}-${pad(dt.getDate())} ${pad(dt.getHours())}:${pad(dt.getMinutes())}:${pad(dt.getSeconds())}`;
+    const parseMoexTime = (s)=>new Date(s.replace(" ","T"));
+    const proxyUrl = (fromIso, tillIso)=>{
+      const p = new URLSearchParams({ ticker: SYMBOL, board: BOARD, from: fromIso, till: tillIso, interval: String(INTERVAL) });
+      return `/api/candles?${p.toString()}`; // ключ только на сервере
+    };
+
+    // Данные
+    let xValues=[], open=[], high=[], low=[], close=[], tIndexByBegin = new Map();
+    let sciChartSurface, wasmContext, ds;
+
+    async function ensureSciChartLoaded(){
+      for(let i=0;i<100;i++){ if(window.SciChart) return; await new Promise(r=>setTimeout(r,100)); }
+      throw new Error("SciChart не загрузился");
+    }
+
+    async function initChart(){
+      const { SciChartSurface, DateTimeNumericAxis, FastCandlestickRenderableSeries, OhlcDataSeries,
+              ZoomPanModifier, MouseWheelZoomModifier, ZoomExtentsModifier, RolloverModifier, SciChartJsNavyTheme } = SciChart;
+
+      SciChartSurface.setRuntimeLicenseKey(""); // Community
+      const init = await SciChartSurface.create("root", { theme: new SciChartJsNavyTheme() });
+      sciChartSurface = init.sciChartSurface; wasmContext = init.wasmContext;
+
+      const xAxis = new DateTimeNumericAxis(wasmContext);
+      const yAxis = new SciChart.NumericAxis(wasmContext);
+      xAxis.drawMajorGridLines = false; yAxis.drawMinorGridLines = false;
+      sciChartSurface.xAxes.add(xAxis); sciChartSurface.yAxes.add(yAxis);
+
+      ds = new OhlcDataSeries(wasmContext, { xValues, openValues:open, highValues:high, lowValues:low, closeValues:close });
+      sciChartSurface.renderableSeries.add(new FastCandlestickRenderableSeries(wasmContext, { dataSeries: ds }));
+
+      sciChartSurface.chartModifiers.add(
+        new ZoomPanModifier({ enableZoom:true }),
+        new MouseWheelZoomModifier(),
+        new ZoomExtentsModifier(),
+        new RolloverModifier({ showTooltip:true })
+      );
+    }
+
+    async function fetchJson(url){
+      const r = await fetch(url, { cache:"no-cache" });
+      if(!r.ok) throw new Error(`HTTP ${r.status} ${r.statusText}`);
+      return await r.json();
+    }
+
+    async function loadInitial(){
+      const till = new Date(), from = new Date(till.getTime() - LOOKBACK_MIN*60_000);
+      setStatus("Загрузка истории…");
+      const json = await fetchJson(proxyUrl(toIsoLocal(from), toIsoLocal(till)));
+
+      const cols = json?.candles?.columns || [], data = json?.candles?.data || [];
+      const ci = { open: cols.indexOf("open"), close: cols.indexOf("close"),
+                   high: cols.indexOf("high"), low: cols.indexOf("low"), begin: cols.indexOf("begin") };
+      if (ci.begin < 0) throw new Error("MOEX: нет колонки begin");
+
+      xValues.length = open.length = high.length = low.length = close.length = 0;
+      tIndexByBegin.clear();
+      for (let i=0;i<data.length;i++){
+        const row = data[i], tStr=row[ci.begin], t=+parseMoexTime(tStr);
+        xValues.push(t);
+        open.push(+row[ci.open]); high.push(+row[ci.high]); low.push(+row[ci.low]); close.push(+row[ci.close]);
+        tIndexByBegin.set(tStr, i);
+      }
+      ds.clear(); ds.appendRange(xValues, open, high, low, close);
+      sciChartSurface.zoomExtents();
+      setStatus(`Загружено ${data.length} свечей`);
+    }
+
+    async function pollTail(){
+      try{
+        const till = new Date(), from = new Date(till.getTime() - 90*60_000);
+        const json = await fetchJson(proxyUrl(toIsoLocal(from), toIsoLocal(till)));
+        const cols = json?.candles?.columns || [], data = json?.candles?.data || [];
+        const ci = { open: cols.indexOf("open"), close: cols.indexOf("close"),
+                     high: cols.indexOf("high"), low: cols.indexOf("low"), begin: cols.indexOf("begin") };
+
+        let appended=0, updated=0;
+        for(const row of data){
+          const tStr=row[ci.begin], t=+parseMoexTime(tStr);
+          const o=+row[ci.open], h=+row[ci.high], l=+row[ci.low], c=+row[ci.close];
+          if(tIndexByBegin.has(tStr)){ const i=tIndexByBegin.get(tStr); open[i]=o; high[i]=h; low[i]=l; close[i]=c; updated++; }
+          else { const i=xValues.length; xValues.push(t); open.push(o); high.push(h); low.push(l); close.push(c); tIndexByBegin.set(tStr,i); appended++; }
+        }
+        ds.clear(); ds.appendRange(xValues, open, high, low, close);
+        setStatus(`Обновлено: +${appended}, изменено: ${updated} | всего: ${xValues.length}`);
+      }catch(e){ setStatus("Ошибка: "+(e?.message||e)); }
+    }
+
+    (async function start(){
+      try{
+        await ensureSciChartLoaded();
+        await initChart();
+        await loadInitial();
+        setInterval(pollTail, POLL_MS);
+      }catch(e){ setStatus("Старт не удался: "+(e?.message||e)); }
+    })();
+  </script>
+</body>
+</html>
